@@ -11,6 +11,7 @@ use x11rb::rust_connection::RustConnection as Connection;
 use x11rb::wrapper::ConnectionExt;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +23,28 @@ pub struct Clipboard {
     reader: Context,
     writer: Arc<Context>,
     selections: Arc<RwLock<HashMap<Atom, (Atom, Vec<u8>)>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wake a worker blocked in wait_for_event so it can check the stop flag.
+        let wake = xproto::ClientMessageEvent::new(
+            32,
+            self.writer.window,
+            AtomEnum::NONE,
+            [0u32; 5],
+        );
+        let _ = xproto::send_event(
+            &self.writer.connection,
+            false,
+            self.writer.window,
+            EventMask::NO_EVENT,
+            wake,
+        );
+        let _ = self.writer.connection.flush();
+    }
 }
 
 impl Clipboard {
@@ -30,10 +53,12 @@ impl Clipboard {
         let reader = Context::new(None)?;
         let writer = Arc::new(Context::new(None)?);
         let selections = Arc::new(RwLock::new(HashMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
 
         let worker = Worker {
             context: Arc::clone(&writer),
             selections: Arc::clone(&selections),
+            stop: Arc::clone(&stop),
         };
 
         thread::spawn(move || worker.run());
@@ -42,6 +67,7 @@ impl Clipboard {
             reader,
             writer,
             selections,
+            stop,
         })
     }
 
@@ -357,6 +383,7 @@ impl Context {
 pub struct Worker {
     context: Arc<Context>,
     selections: Arc<RwLock<HashMap<Atom, (Atom, Vec<u8>)>>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -429,6 +456,15 @@ impl Worker {
                     }
                 }
                 _ => (),
+            }
+            // Keep serving selection requests until another client takes ownership.
+            if self.stop.load(Ordering::Acquire)
+                && self
+                    .selections
+                    .read()
+                    .map_or(true, |owned| owned.is_empty())
+            {
+                break;
             }
         }
     }
